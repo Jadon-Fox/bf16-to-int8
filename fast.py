@@ -1,4 +1,4 @@
-"""Optional numpy twins of the stdlib quant loops in nf4.py / nested_nf.py.
+"""Optional numpy twins of the stdlib quant loops in nf4.py / nested_nf.py / keystone.py.
 Same math, same bytes: f64 host arithmetic, round-half-even, first-min ties.
 None of this is required. Set BF16_TO_INT8_NO_NUMPY=1 to force the stdlib path.
 """
@@ -21,7 +21,7 @@ def available() -> bool:
 
 
 def unpack_dense(dtype: str, raw: bytes, n_elem: int) -> "np.ndarray":
-    """BF16 / F16 / F32 little-endian → f64 (exact widening, like dtype_io)."""
+    """BF16 / F16 / F32 little-endian -> f64 (exact widening, like dtype_io)."""
     if dtype == "BF16":
         u = np.frombuffer(raw, dtype="<u2", count=n_elem).astype(np.uint32) << 16
         return u.view(np.float32).astype(np.float64)
@@ -30,6 +30,30 @@ def unpack_dense(dtype: str, raw: bytes, n_elem: int) -> "np.ndarray":
     if dtype == "F32":
         return np.frombuffer(raw, dtype="<f4", count=n_elem).astype(np.float64)
     raise ValueError(f"dense unpack does not support dtype {dtype}")
+
+
+def pack_bf16(x: "np.ndarray") -> bytes:
+    """Match dtype_io.pack_bf16: float32 bit-pattern high 16 bits as <u2."""
+    f32 = np.asarray(x, dtype="<f4")
+    u32 = f32.view("<u4")
+    u16 = ((u32 >> 16) & 0xFFFF).astype("<u2")
+    return u16.tobytes()
+
+
+def split_bf16_raw(raw_bf16: bytes, n_elem: int) -> Tuple[bytes, bytes]:
+    """Twin of keystone.split_bf16_raw."""
+    u16 = np.frombuffer(raw_bf16, dtype="<u2", count=n_elem)
+    hi4 = ((u16 >> 12) & 0x0F).astype(np.uint8)
+    lo12 = (u16 & 0x0FFF).astype("<u2")
+    return pack_nibbles(hi4, NIBBLE_LO_THEN_HI), lo12.tobytes()
+
+
+def inflate_bf16(hole: bytes, plug: bytes, n_elem: int) -> "np.ndarray":
+    """Twin of keystone.inflate -> f64."""
+    hi4 = unpack_nibbles(hole, n_elem, NIBBLE_LO_THEN_HI).astype(np.uint32)
+    lo12 = np.frombuffer(plug, dtype="<u2", count=n_elem).astype(np.uint32) & 0x0FFF
+    u32 = ((hi4 << 12) | lo12) << 16
+    return u32.view(np.float32).astype(np.float64)
 
 
 def _blocks(x: "np.ndarray", blocksize: int) -> "np.ndarray":

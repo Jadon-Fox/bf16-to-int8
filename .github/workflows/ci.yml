@@ -24,11 +24,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Build pure-C11 pin_verify (x86-64-v3, VNNI-free)
+        run: |
+          make all check-vnni
       - name: Install pytest
         run: pip install pytest
       - name: Unit tests, stdlib only (no GPU build required)
-        run: python -m pytest -q test_nf4_to_int8.py test_fast_parity.py test_pin_load.py
+        run: python -m pytest -q test_nf4_to_int8.py test_fast_parity.py test_pin_load.py test_universal_keystone_pin.py
       - name: Install numpy + safetensors
         run: pip install numpy safetensors
       - name: Unit tests, numpy fast path + HF safetensors read-back
-        run: python -m pytest -q test_nf4_to_int8.py test_fast_parity.py test_pin_load.py
+        run: python -m pytest -q test_nf4_to_int8.py test_fast_parity.py test_pin_load.py test_universal_keystone_pin.py
