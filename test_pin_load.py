@@ -231,3 +231,14 @@ def test_cpu_compare_twins_agree():
         assert b["n_over_half_scale"] == a["n_over_half_scale"]
         assert abs(b["max_abs"] - a["max_abs"]) < 1e-12
         assert abs(b["sum_sq"] - a["sum_sq"]) < 1e-9
+
+
+if __name__ == "__main__":
+    test_verify_all_dests_and_dequant_matches_reference()
+    test_verify_refuses_bad_pins()
+    test_verify_refuses_hand_edited_nf8_cells()
+    test_verify_cli_exit_codes()
+    test_config_quant_method_follows_dest()
+    test_compare_cpu_transfer_exact()
+    test_cpu_compare_twins_agree()
+    print("TEST_PIN_LOAD_GREEN")
