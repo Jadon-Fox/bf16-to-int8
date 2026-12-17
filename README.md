@@ -1,38 +1,46 @@
-# convert pin — BF16 → INT8 (or NF4)
-**Download BF16 (or F16). Convert once.** Do not download GGUF/GPTQ/AWQ/Unsloth-4bit and requant.
-Repo name hangover was `nf4-to-int8`. Canonical dest schema is `bf16_to_int8_pin_v1`. NF4→INT8 is a lossy second hop (`--allow-requant` only).
+# convert pin — Universal BF16/F16 -> INT8 & Keystone Pin Factory
+
+**Download dense BF16 (or F16). Convert once.** Pre-quantized NF4 / bitsandbytes / GPTQ / AWQ / GGUF sources are **fail-closed `HARD_BLOCK`**.
+
+Supports all `/opt/orch/current` model architectures (`llama`, `qwen2`/`qwen3`, `phi4`, `gemma4`), single-shard `model.safetensors`, and multi-shard `model.safetensors.index.json`, propagating `config.json`, `tokenizer.json`, `tokenizer_config.json`, and `special_tokens_map.json` and emitting a deterministic SHA-256 `pin_manifest.json`.
+
 ```bash
-# default: BF16/F16 safetensors → INT8 pin (orch loader ABI)
-python3 bf16_to_int8.py pin --src /path/to/phi-4-mini-bf16 --out /path/to/int8-pin --to int8
-# hangover CLI name (same entry):
-python3 nf4_to_int8.py pin --src /path/to/phi-4-mini-bf16 --out /path/to/int8-pin --to int8
-# fit case: same source → NF4 pin
-python3 nf4_to_int8.py pin --src /path/to/phi-4-mini-bf16 --out /path/to/nf4-pin --to nf4
-# nested NF8: keep the 16 Gaussian cells, plug = sub-index (orch H-TILE L0/L1)
-python3 nf4_to_int8.py pin --src /path/to/phi-4-mini-bf16 --out /path/to/nested-nf8 --to nested-nf8
-python3 nf4_to_int8.py pin --src model.safetensors --out /tmp/pin --dry-run
-# HF snapshots with model.safetensors.index.json (2+ shards) are read as one catalog.
+# Default: dense BF16/F16 safetensors -> INT8 pin (bf16_to_int8_pin_v1, /opt/orch/current ABI)
+python3 bf16_to_int8.py pin --src /path/to/model-bf16 --out /path/to/int8-pin --to int8
+
+# Opt-in Keystone VRAM mapper (#8): 4-bit VRAM hole + host plug -> keystone_int8_pin_v1
+python3 bf16_to_int8.py pin --src /path/to/model-bf16 --out /path/to/mapped-pin \
+  --to mapped-int8 --plug nested --vram-gib 12 --profile phi4-mini
+
+# Fit destination: dense BF16/F16 -> NF4 pin or Nested-NF8 pin
+python3 bf16_to_int8.py pin --src /path/to/model-bf16 --out /path/to/nf4-pin --to nf4
+python3 bf16_to_int8.py pin --src /path/to/model-bf16 --out /path/to/nested-nf8 --to nested-nf8
+
+# VRAM budget planner without weight conversion
+python3 bf16_to_int8.py map --profile llama-8b --plug nested --vram-gib 12
 ```
-Check a pin before handing it to orch (CPU, no source needed, exit 3 on any ABI error):
+
+## Pure-C11 Standalone Verifier & Python Reference Verifier
+
+Build and run the zero-Python C11 verifier (`-std=c11 -O2 -march=x86-64-v3 -mno-avx512vnni -Wall -Wextra -Werror`, `0` `vpdp*` VNNI instructions):
+
 ```bash
-python3 bf16_to_int8.py verify --pin /path/to/int8-pin           # schema, shapes, scales, state JSON
-python3 bf16_to_int8.py verify --pin /path/to/int8-pin --expand  # also dequant every linear on the host
-python3 compare_pin_vs_src.py --pin /path/to/int8-pin             # vs original BF16. CUDA if built, else CPU
+make all check-vnni
+./build/pin_verify --pin /path/to/int8-pin --expand --require-manifest
+ORCH_MAPPED_INT8_PIN=/path/to/mapped-pin ./build/pin_verify --check-env --expand
+
+# Python reference verifier & source comparator
+python3 bf16_to_int8.py verify --pin /path/to/int8-pin --expand
+python3 compare_pin_vs_src.py --pin /path/to/int8-pin
 ```
-Stdlib only by default. If `numpy` is installed the quant loops run vectorized and write **the same bytes** (tested). `BF16_TO_INT8_NO_NUMPY=1` forces the stdlib path. Output `model.safetensors` follows the spec (contiguous offsets), so HF `safetensors` opens it.
-Already-quantized NF4 is **refused** unless `--allow-requant` (lossy second hop; cannot restore BF16).
-| flag | default | |
-|------|---------|--|
-| `--to` | `int8` | dest pin: `int8` or `nf4` |
-| `--dense` | `quantize` | 16-bit linears → dest. `copy` to leave BF16 |
-| `--embed` | `copy` | embeddings / lm_head stay BF16 |
-| (norms) | always copy | RMSNorm / bias / rotary never quantized |
-| `--allow-requant` | off | only if the only copy you have is already NF4 |
-GPTQ, AWQ, GGUF: refuse. Get the HuggingFace **BF16/F16** tree.
-## Why both dests
-| dest | when |
-|------|------|
-| **INT8** | better unfold from BF16, ~8 bit, orch `bf16_to_int8_pin_v1` loader |
-| **NF4** | need to **fit** on 12 GB. Better 4-bit than INT4 for QLoRA-style dequant. Schema `bf16_to_nf4_pin_v1` |
-Ampere still GEMMs in f16/f32. Storage only. Meaning Version: 0.3.4.
-INT4 dest is not offered (worse unfold than NF4 at the same size).
+
+Stdlib-only by default. When `numpy` is installed, `fast.py` runs vectorized f64 arithmetic writing **byte-identical** outputs (`BF16_TO_INT8_NO_NUMPY=1` forces the stdlib loops).
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--to` | `int8` | `int8` (`bf16_to_int8_pin_v1`), `mapped-int8` (`keystone_int8_pin_v1`), `nf4`, or `nested-nf8` |
+| `--plug` | `nested` | `mapped-int8` plug encoding: `nested` (4-bit NF8 sub-cell) or `bitplane` (12-bit exact BF16 LSBs) |
+| `--dense` | `quantize` | 16/32-bit 2D linears -> dest (`copy` leaves dense) |
+| `--embed` | `copy` | Token embeddings, PLE lookup tables, and `lm_head` stay BF16/F16 |
+| (norms) | always copy | RMSNorm / LayerNorm / head norms / biases / `layer_scalar` / rotary never quantized |
+| `--allow-requant` | off | Legacy lossy NF4->INT8 escape hatch only (never permitted for `mapped-int8` or `nested-nf8`) |

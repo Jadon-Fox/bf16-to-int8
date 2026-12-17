@@ -8,7 +8,41 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-import pytest
+try:
+    import pytest
+except ImportError:
+    class _PytestFallback:
+        class mark:
+            @staticmethod
+            def skipif(cond, reason=""):
+                def dec(fn):
+                    fn._skip = bool(cond)
+                    return fn
+                return dec
+
+            @staticmethod
+            def parametrize(_names, _vals):
+                def dec(fn):
+                    return fn
+                return dec
+
+        @staticmethod
+        def raises(exc_type):
+            import contextlib
+            @contextlib.contextmanager
+            def _ctx():
+                try:
+                    yield
+                except exc_type:
+                    return
+                raise AssertionError(f"expected {exc_type}")
+            return _ctx()
+
+        @staticmethod
+        def importorskip(modname):
+            return __import__(modname)
+
+    pytest = _PytestFallback()  # type: ignore[assignment]
 import fast
 from dtype_io import pack_bf16, unpack_bf16
 from nested_nf import NF8_CELLS, encode_nested
@@ -83,7 +117,7 @@ def _write_src(src: Path, w: list) -> None:
 
 
 @needs_np
-@pytest.mark.parametrize("dest", ["int8", "nf4", "nested-nf8"])
+@pytest.mark.parametrize("dest", ["int8", "nf4", "nested-nf8", "mapped-int8"])
 def test_pin_bytes_same_with_and_without_numpy(dest):
     """Whole-pin parity: run the CLI in a subprocess with numpy on, then off."""
     w = _weights(16 * 72)
@@ -146,7 +180,7 @@ def test_hf_safetensors_reads_pin():
         src = Path(td) / "src"
         src.mkdir()
         _write_src(src, w)
-        for dest in ("int8", "nf4", "nested-nf8"):
+        for dest in ("int8", "nf4", "nested-nf8", "mapped-int8"):
             out = Path(td) / dest
             convert_pin(src, out, policy=Policy(dest=dest))
             # safe_open validates the header (offsets, no holes). numpy has no bf16,
@@ -158,3 +192,19 @@ def test_hf_safetensors_reads_pin():
                     for k in keys:
                         if ours.tensors[k].dtype != "BF16":
                             assert f.get_tensor(k).tobytes() == ours.read_bytes(k)
+
+
+if __name__ == "__main__":
+    test_safetensors_no_holes_and_aligned()
+    test_safetensors_rejects_size_mismatch()
+    if fast.available():
+        for _n in (1, 63, 64, 65, 1000, 4097):
+            test_int8_parity(_n)
+        for _n in (1, 64, 65, 1000, 4097):
+            test_nf4_parity(_n)
+        for _n in (1, 65, 1000):
+            test_nested_parity(_n)
+        test_unpack_f16_subnormal_inf()
+        for _d in ("int8", "nf4", "nested-nf8", "mapped-int8"):
+            test_pin_bytes_same_with_and_without_numpy(_d)
+    print("TEST_FAST_PARITY_GREEN")

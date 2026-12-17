@@ -1,99 +1,78 @@
-# INT8 pin ABI v1
-Default source is **dense BF16/F16**. Dest:
-| `--to` | schema | orch |
+# INT8 & Keystone Pin ABI v1
+
+Default source is **dense BF16/F16/F32** (single-shard `model.safetensors` or multi-shard `model.safetensors.index.json`).
+
+| `--to` | schema | orch / loader role |
 |---|---|---|
-| `int8` | `bf16_to_int8_pin_v1` (legacy `nf4_to_int8_pin_v1` still loads) | INT8 pin loader L0 |
-| `nf4` | `bf16_to_nf4_pin_v1` | fit, owned NF4 |
-| `nested-nf8` | `nested_nf8_pin_v1` | hole=NF4 nibble, plug=4-bit sub-cell. `w=NF8_CELLS[h][p]*absmax` |
-NF4 sources are HARD_BLOCK without `--allow-requant`. `nested-nf8` **never** from NF4 (no within-cell bits).
-## nested_nf8_pin_v1
-Per linear:
-- `{stem}.weight` U8 packed hole (NF4 nibbles, lo-then-hi)
-- `{stem}.weight.nf8_plug` U8 packed plug (4-bit sub-index)
-- `{stem}.weight.absmax` F32
-- `{stem}.weight.quant_map` F32 16 (parent NF4 table)
-- `{stem}.weight.nested_state` JSON
-- `_nf8_cells` F32 [16,16] once per file (SSOT also `include/nf8_cells.h`)
-## Directory
-```
+| `int8` (default) | `bf16_to_int8_pin_v1` (legacy `nf4_to_int8_pin_v1`) | Product INT8 pin loader L0 (`ORCH_INT8_PIN`) |
+| `mapped-int8` | `keystone_int8_pin_v1` | Opt-in VRAM mapper (`ORCH_MAPPED_INT8_PIN`, Issue #8): 4-bit VRAM hole + host plug -> Mode-A inflate -> symmetric INT8 |
+| `nf4` | `bf16_to_nf4_pin_v1` | Owned single-quant NF4 fit destination |
+| `nested-nf8` | `nested_nf8_pin_v1` | Hole = NF4 nibble, plug = 4-bit sub-cell (`w = NF8_CELLS[h][p] * absmax`) |
+
+NF4 / bitsandbytes / 4-bit sources are **fail-closed `HARD_BLOCK`** (non-zero exit). `mapped-int8` and `nested-nf8` **never** accept NF4 sources even with `--allow-requant` (no within-cell bits exist to recover).
+
+## Supported `/opt/orch/current` Model Families
+
+All 4 `/opt/orch/current` adapter families convert deterministically from single-shard or multi-shard HF snapshots:
+- **`llama`** (`llama`, `llama3`, `mistral`, `smollm2`): split `q_proj`/`k_proj`/`v_proj`/`o_proj`, `gate_proj`/`up_proj`/`down_proj`.
+- **`qwen2` / `qwen3`**: split Q/K/V/O + attention biases (`qwen2`) or per-head `q_norm`/`k_norm` (`qwen3`).
+- **`phi4`** (`phi3`, `phi4`, `phi-4`): fused `qkv_proj` and fused `gate_up_proj`.
+- **`gemma4`** (`gemma4` nested `text_config` or `gemma4_text`): `model.language_model.*` text subgraph, 4-norm block (`input_layernorm`, `post_attention_layernorm`, `pre_feedforward_layernorm`, `post_feedforward_layernorm`), `q_norm`/`k_norm`/`v_norm`, `layer_scalar`, shared-KV layers (`num_kv_shared_layers`), and PLE residual injection (`embed_tokens_per_layer` row-gather table kept in BF16/F16, `per_layer_model_projection`, `per_layer_input_gate`, and `per_layer_projection` quantized, `per_layer_projection_norm` and `post_per_layer_input_norm` kept). Out-of-subgraph multimodal towers (`model.vision_tower.*`, `model.audio_tower.*`) pass through untouched.
+
+## Directory Layout
+
+```text
 <pin>/
-  model.safetensors
-  pin.json
-  CONVERT_REPORT.json
-  config.json # quantization_config.quant_method = bf16_to_int8_pin
-  tokenizer* / generation_* # copied if present
+  model.safetensors          # contiguous data_offsets, wide dtypes first (4/2-byte aligned)
+  pin.json                   # pin schema + summary counts
+  pin_manifest.json          # deterministic pin_manifest_v1: per-tensor role, scale, SHA-256
+  CONVERT_REPORT.json        # per-module conversion error report
+  vram_map.json              # vram_map_v1 placement budget (mapped-int8 only)
+  config.json                # propagated with updated quantization_config
+  tokenizer.json             # propagated if present in source
+  tokenizer_config.json      # propagated if present in source
+  special_tokens_map.json    # propagated if present in source
 ```
-`model.safetensors` is spec-conformant: data offsets are contiguous with no gaps (wide dtypes first, so F32 stays 4-aligned). Pins written before this rule had 8-byte gaps; the repo's own reader still opens them, but HF `safetensors` and `verify` refuse them. Re-convert.
-`verify` also refuses a file whose offsets do not end exactly at the last byte (truncated copy, trailing padding) and reports an unreadable header as `ok: false`, exit 3.
-`config.json` `quantization_config.quant_method` follows the dest: `bf16_to_int8_pin`, `bf16_to_nf4_pin`, or `nested_nf8_pin`, plus `schema` (same string as `pin.json`).
-Reference reader: `pin_load.py` (`python3 bf16_to_int8.py verify --pin DIR`). What it refuses, the orch loader should refuse.
-`pin.json` (required):
-```json
-{
-  "schema": "bf16_to_int8_pin_v1",
-  "n_nf4_modules": 122,
-  "n_passthrough": 72,
-  "int8_blocksize": 64,
-  "int8_scheme": "symmetric_per_block_zp0"
-}
+
+`model.safetensors` is spec-conformant: `data_offsets` start at `0`, tile the data section with zero gaps or overlaps, keep every tensor aligned to its element width, and end at the file's exact last byte.
+
+## `bf16_to_int8_pin_v1` (Default `--to int8`)
+
+Per converted 2D linear:
+| Tensor | dtype | shape | contract |
+|--------|-------|-------|----------|
+| `{stem}.weight` | **I8** | `[out, in]` | signed two's complement row-major, `qmin = -127`, `qmax = 127`, `zp = 0` (`0x80` / `-128` forbidden) |
+| `{stem}.weight.int8_scale` | **F32** LE | `[ceil(out*in / B)]` | 4-byte aligned, finite `> 0.0`, `scale = amax / 127` (`1.0` on all-zero block) |
+| `{stem}.weight.int8_state` | **U8** | `[nbytes]` | UTF-8 JSON (`quant_type = "int8_symmetric"`, `blocksize`, `shape`, `src_quant`) |
+
+Always copied (never quantized): RMSNorm, LayerNorm, head norms, biases, `layer_scalar`, rotary caches, and token embeddings / `lm_head` (unless `--embed quantize` is explicitly requested).
+
+## `keystone_int8_pin_v1` (Opt-in `--to mapped-int8`, Issue #8)
+
+Opt-in runtime env: `ORCH_MAPPED_INT8_PIN=/abs/path/to/pin`. When unset, the runtime default path is untouched. Do not invent `ORCH_BASE_PACK`.
+
+Per converted 2D linear:
+- `{stem}.weight`: **U8** `[(numel + 1) // 2, 1]` packed 4-bit VRAM hole (`lo_then_hi`).
+- `{stem}.weight.plug`:
+  - `--plug nested` (default): **U8** `[(numel + 1) // 2, 1]` 4-bit NF8 sub-quantile plug, paired with `{stem}.weight.absmax` (**F32** `[n_blocks]`), `{stem}.weight.quant_map` (**F32** `[16]`), and global `_nf8_cells` (**F32** `[16, 16]`, matching `include/nf8_cells.h`).
+  - `--plug bitplane`: **U16** `[numel]` 12-bit IEEE BF16 LSBs (`(u16 & 0xF000) == 0`); `(hole << 12) | plug` reconstructs bit-exact BF16.
+- `{stem}.weight.int8_scale`: **F32** `[ceil(numel / B)]` symmetric INT8 scale of the inflated weights (`amax / 127`).
+- `{stem}.weight.keystone_state`: **U8** UTF-8 JSON (`quant_type = "mapped_int8"`, `plug`, `blocksize`, `shape`, `src_quant`, `compute = "inflate_then_int8"`).
+
+## `pin_manifest.json` (`pin_manifest_v1`)
+
+Deterministic manifest (zero timestamps, zero host-directory paths, sorted side files and tensor table):
+- `architecture`, `orch_adapter`, `model_type`, `text_model_type`
+- `tie_word_embeddings`: `true`, `false`, or `"OPEN"` when undeclared in `config.json` (`0x07 OPEN` is never coerced to `false`)
+- `output_shards` and `side_files` with byte counts and FIPS 180-4 SHA-256 digests
+- `tensors`: per-tensor `name`, `role` (`OrchTensorRole`), `layer`, `disposition`, `dtype`, `shape`, `data_offsets`, `nbytes`, `sha256`, `src_sha256`, and `scale` provenance (`tensor`, `blocksize`, `n_blocks`, `min`, `max`, `sha256`, plus `plug_mode` / `plug_tensor` / `plug_sha256` on `keystone_int8_pin_v1`).
+
+## Standalone Pure-C11 Verifier (`src/pin_verify.c`)
+
+Compiled with `-std=c11 -O2 -march=x86-64-v3 -mno-avx512vnni -Wall -Wextra -Werror` (zero Python, zero `vpdp*` VNNI ops):
+
+```bash
+make all check-vnni
+./build/pin_verify --pin /path/to/pin --expand --require-manifest
+ORCH_MAPPED_INT8_PIN=/path/to/mapped-pin ./build/pin_verify --check-env --expand
 ```
-Loader requires `schema=bf16_to_int8_pin_v1` (or legacy `nf4_to_int8_pin_v1`). Extra keys are informational:
-```json
-{
-  "schema": "bf16_to_int8_pin_v1",
-  "n_nf4_modules": 122,
-  "n_dense_modules": 6,
-  "n_converted": 128,
-  "n_passthrough": 72,
-  "src_kinds": ["nf4", "bf16"],
-  "policy": {"linears": "int8", "dense": "int8", "embed": "copy", "norm": "copy"},
-  "int8_blocksize": 64,
-  "int8_scheme": "symmetric_per_block_zp0"
-}
-```
-`src_quant` in each `int8_state` may be `nf4`, `fp4`, `bf16`, `f16`, or `f32`. Dequant formula is the same.
-**Always copied (never INT8):** RMSNorm, LayerNorm, bias, rotary `inv_freq`.
-## Per converted linear (was NF4)
-| Tensor | dtype | shape | bytes |
-|--------|-------|-------|-------|
-| `{stem}.weight` | **I8** | `[out, in]` | `out*in` signed bytes, two's complement, row-major |
-| `{stem}.weight.int8_scale` | **F32** LE | `[ceil(out*in / B)]` | `scale = amax/127` |
-| `{stem}.weight.int8_state` | **U8** | `[nbytes]` | UTF-8 JSON, not pickle |
-`int8_state` JSON:
-```json
-{
-  "quant_type": "int8_symmetric",
-  "blocksize": 64,
-  "shape": [out, in],
-  "src_quant": "nf4",
-  "double_quant": "double"
-}
-```
-`double_quant` is `"double"` or `"single"` (source NF4). Loader does **not** re-decode NF4.
-### Dequant (host or device, once at load or per tile)
-```
-B = blocksize (64)
-w[i] = int8_as_signed(weight_bytes[i]) * scale[i / B]
-int8_as_signed: b < 128 ? b : b - 256
-qmin=-127 qmax=127 zp=0
-```
-Phi-4 Mini stems (122): all `self_attn.qkv_proj` / `o_proj`; `mlp.gate_up_proj` / `down_proj` except layers **1, 3, 30**.
-## Passthrough (copy, do not requant)
-Embed, RMSNorms, and skipped MLPs stay **BF16** (or whatever dtype they had). Names unchanged.
-## C side-POD (add; do not stuff into TensorMeta)
-Existing `DTYPE_NF4 = 5`. Suggest:
-```
-#define DTYPE_INT8 6
-typedef struct {
-    int32_t blocksize; /* 64 */
-    int32_t out_features;
-    int32_t in_features;
-    int32_t zp; /* 0 */
-} Int8Meta;
-```
-`TensorMeta.dtype = DTYPE_INT8` → `ptr` is I8 packed row-major. Scales are a **companion** F32 buffer, length `ceil(numel/blocksize)`, not inside `TensorMeta`.
-## Loader must not
-- Invent `ORCH_BASE_PACK`
-- Default the product pin off NF4
-- Claim INT8 Tensor-Core MMA from this file (storage only)
-- Convert per step
